@@ -1,0 +1,11 @@
+{
+  "name": "fairweather-orrery",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A mechanically driven brass orrery rendered with WebGL 2.",
+  "scripts": {
+    "test": "node --test tests/mechanism.test.mjs",
+    "start": "python3 -m http.server 5173 --bind 127.0.0.1"
+  }
+}

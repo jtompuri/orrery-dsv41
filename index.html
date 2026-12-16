@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07080a">
+  <title>The Fairweather Orrery</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2230%22 fill=%22%23090807%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%2226%22 fill=%22none%22 stroke=%22%23c9a45f%22 stroke-width=%224%22/%3E%3Ccircle cx=%2232%22 cy=%2232%22 r=%228%22 fill=%22%23e6cd94%22/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three/three.module.js",
+        "three/addons/": "./vendor/three/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="orrery-canvas" aria-label="A brass mechanical orrery under a glass dome"></canvas>
+  <div class="vignette" aria-hidden="true"></div>
+
+  <header class="masthead">
+    <div class="masthead-kicker">A mechanical model of the heavens</div>
+    <h1>The Fairweather Orrery</h1>
+    <div class="masthead-rule" aria-hidden="true"></div>
+    <div class="masthead-maker">W. Fairweather &amp; Son &middot; London &middot; 1784</div>
+  </header>
+
+  <div class="hint" aria-hidden="true">Drag to orbit &middot; Scroll to zoom &middot; Click a planet to trace</div>
+
+  <aside id="orrery-label" hidden aria-live="polite"></aside>
+
+  <section class="console" aria-label="Orrery controls">
+    <div class="console-top">
+      <div class="transport">
+        <button id="orrery-play" class="control-button" type="button" data-playing="true" aria-label="Pause" title="Pause">
+          <svg class="icon icon-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2 19 12 8 18.8Z"/></svg>
+          <svg class="icon icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.6v14H7zM13.4 5H17v14h-3.6z"/></svg>
+        </button>
+        <button id="orrery-reverse" class="control-button" type="button" aria-label="Reverse motion" title="Reverse motion" aria-pressed="false">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M11.6 5.1a7 7 0 1 0 6.7 9h-1.8a5.2 5.2 0 1 1-4.9-7.2v2.5l4.6-3.7L11.6 2Z"/>
+          </svg>
+        </button>
+        <div class="transport-caption">
+          <span class="field-label">Motion</span>
+          <span class="transport-state" id="orrery-motion-state">Running</span>
+        </div>
+      </div>
+
+      <div class="readout-block">
+        <span class="field-label">Elapsed since start</span>
+        <div class="readout" id="orrery-readout">0.000 drive turns &middot; 0.000 Earth years</div>
+      </div>
+    </div>
+
+    <div class="console-rule" aria-hidden="true"></div>
+
+    <div class="console-bottom">
+      <label class="slider-field" for="orrery-speed">
+        <span class="field-label">Rate <b id="orrery-speed-value">2.00&times;</b></span>
+        <input id="orrery-speed" type="range" min="0" max="1000" step="1" value="429" aria-label="Motion speed, logarithmic from 0.25 to 32 times">
+      </label>
+
+      <label class="slider-field" for="orrery-section">
+        <span class="field-label">Section <b id="orrery-section-value">Open</b></span>
+        <input id="orrery-section" type="range" min="0" max="1" step="0.001" value="0" aria-label="Section view from closed to half cut">
+      </label>
+    </div>
+  </section>
+
+  <div id="orrery-fatal" hidden role="alert"></div>
+
+  <script>
+    (function () {
+      var el = document.getElementById('orrery-fatal');
+      function fail(message) {
+        if (!el) return;
+        el.textContent = message;
+        el.hidden = false;
+      }
+      window.addEventListener('error', function (event) {
+        fail('Error: ' + (event.message || event.error));
+      });
+      window.addEventListener('unhandledrejection', function (event) {
+        fail('Error: ' + (event.reason && event.reason.message ? event.reason.message : event.reason));
+      });
+    })();
+  </script>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

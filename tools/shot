@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Screenshot a page in headless Chromium with software WebGL and report
+console errors.  Intended for verifying the Fairweather Orrery locally.
+
+Usage examples:
+  tools/shot --help
+  tools/shot http://127.0.0.1:5173/?paused=1 --out /tmp/orrery.png
+  tools/shot --click-planet Saturn
+  tools/shot --drag-crank
+"""
+import argparse
+import base64
+import json
+import os
+import math
+import random
+import select
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+CHROME = os.environ.get("CHROME", "google-chrome")
+
+
+class WebSocket:
+    def __init__(self, host, port, path):
+        self.sock = socket.create_connection((host, port), timeout=30)
+        self.sock.settimeout(120)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "\r\n"
+        )
+        self.sock.sendall(req.encode())
+        response = b""
+        while b"\r\n\r\n" not in response:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WebSocket handshake failed")
+            response += chunk
+        status = response.split(b"\r\n", 1)[0]
+        if b"101" not in status:
+            raise RuntimeError(f"WebSocket handshake failed: {status!r}")
+        self._buf = b""
+        self._frag = bytearray()
+
+    def _read_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise RuntimeError("WebSocket closed")
+            data += chunk
+        return data
+
+    def send(self, text):
+        payload = text.encode()
+        header = bytearray()
+        header.append(0x81)  # FIN + text
+        n = len(payload)
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header += struct.pack("!H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack("!Q", n)
+        mask = os.urandom(4)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv(self):
+        while True:
+            first = self._read_exact(2)
+            fin = first[0] & 0x80
+            opcode = first[0] & 0x0F
+            masked = first[1] & 0x80
+            length = first[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else None
+            payload = self._read_exact(length) if length else b""
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                raise RuntimeError("WebSocket closed by peer")
+            if opcode == 0x9:
+                self._pong(payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                self._frag = bytearray(payload)
+            elif opcode == 0x0:
+                self._frag += payload
+            if fin and self._frag is not None:
+                text = self._frag.decode()
+                self._frag = bytearray()
+                return text
+
+    def _pong(self, payload):
+        header = bytearray([0x8A, 0x80 | len(payload)])
+        mask = os.urandom(4)
+        header += mask
+        self.sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class CDP:
+    def __init__(self, ws):
+        self.ws = ws
+        self.next_id = 1
+        self.events = []
+        self.console_errors = []
+        self.console_warnings = []
+
+    def _record(self, msg):
+        if "method" in msg:
+            self.events.append(msg)
+            method = msg["method"]
+            params = msg.get("params", {})
+            if method == "Runtime.consoleAPICalled":
+                if params.get("type") in ("error", "warning"):
+                    text = " ".join(
+                        str(a.get("value", a.get("description", "")))
+                        for a in params.get("args", [])
+                    )
+                    if params.get("type") == "error":
+                        self.console_errors.append(f"console.{params['type']}: {text}")
+                    else:
+                        self.console_warnings.append(f"console.{params['type']}: {text}")
+            elif method == "Runtime.exceptionThrown":
+                details = params.get("exceptionDetails", {})
+                text = details.get("exception", {}).get("description") or details.get("text", "")
+                self.console_errors.append(f"exception: {text}")
+            elif method == "Log.entryAdded":
+                entry = params.get("entry", {})
+                if entry.get("level") == "error":
+                    self.console_errors.append(f"log: {entry.get('text', '')}")
+
+    def call(self, method, params=None, timeout=60):
+        cid = self.next_id
+        self.next_id += 1
+        self.ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == cid:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error']}")
+                return msg.get("result", {})
+            self._record(msg)
+        raise TimeoutError(method)
+
+    def pump(self, seconds):
+        end = time.time() + seconds
+        while True:
+            remaining = end - time.time()
+            if remaining <= 0:
+                break
+            ready, _, _ = select.select([self.ws.sock], [], [], min(remaining, 0.2))
+            if not ready:
+                continue
+            try:
+                msg = json.loads(self.ws.recv())
+            except socket.timeout:
+                break
+            self._record(msg)
+
+
+def wait_for_port(port, timeout=20):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as r:
+                data = json.loads(r.read())
+                if data:
+                    return data
+        except Exception:
+            pass
+        time.sleep(0.2)
+    raise RuntimeError("Chrome DevTools did not start")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Screenshot a page in headless Chromium (software WebGL) and report console errors.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    ap.add_argument("url", nargs="?", default="http://127.0.0.1:5173/")
+    ap.add_argument("--out", default="shot.png", help="output PNG (default shot.png)")
+    ap.add_argument("--width", type=int, default=1400)
+    ap.add_argument("--height", type=int, default=900)
+    ap.add_argument("--wait", type=float, default=8.0, help="seconds to wait after load")
+    ap.add_argument("--chrome", default=CHROME)
+    ap.add_argument("--click-planet", help="click the named planet before the screenshot")
+    ap.add_argument("--click", help="click at x,y before the screenshot")
+    ap.add_argument("--drag-crank", type=float, default=None,
+                    help="drag the crank knob by this many radians")
+    ap.add_argument("--scroll-camera", type=float, default=None,
+                    help="dispatch this wheel delta at the viewport centre")
+    ap.add_argument("--drag-camera", help="drag the camera by dx,dy CSS pixels")
+    ap.add_argument("--eval", help="JavaScript expression to evaluate after load")
+    ap.add_argument("--json", action="store_true", help="print captured console errors as JSON")
+    ap.add_argument("--no-screenshot", action="store_true", help="skip the PNG (for console/interaction checks)")
+    args = ap.parse_args()
+
+    tmp = tempfile.mkdtemp(prefix="orrery-shot-")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    cmd = [
+        args.chrome,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+        "--hide-scrollbars",
+        "--disable-background-timer-throttling",
+        "--disable-renderer-backgrounding",
+        "--disable-backgrounding-occluded-windows",
+        "--remote-allow-origins=*",
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={tmp}",
+        f"--window-size={args.width},{args.height}",
+        "about:blank",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ws = None
+    try:
+        targets = wait_for_port(port)
+        page = next((t for t in targets if t.get("type") == "page"), targets[0])
+        url = page["webSocketDebuggerUrl"]
+        rest = url.split("://", 1)[1]
+        hostport, path = rest.split("/", 1)
+        host, wport = hostport.split(":", 1)
+        ws = WebSocket(host, int(wport), "/" + path)
+        cdp = CDP(ws)
+        cdp.call("Page.enable")
+        cdp.call("Runtime.enable")
+        cdp.call("Log.enable")
+        cdp.call("Emulation.setDeviceMetricsOverride", {
+            "width": args.width, "height": args.height,
+            "deviceScaleFactor": 1, "mobile": False,
+        })
+        cdp.call("Page.navigate", {"url": args.url})
+        cdp.call("Page.bringToFront")
+        cdp.pump(args.wait)
+
+        if args.click_planet:
+            expr = f"window.__orrery && window.__orrery.planetScreen({json.dumps(args.click_planet)})"
+            result = cdp.call("Runtime.evaluate", {
+                "expression": expr, "returnByValue": True, "awaitPromise": True,
+            })
+            pt = result.get("result", {}).get("value")
+            if not pt:
+                print(f"could not find planet {args.click_planet}", file=sys.stderr)
+            else:
+                for etype in ("mousePressed", "mouseReleased"):
+                    cdp.call("Input.dispatchMouseEvent", {
+                        "type": etype, "x": pt["x"], "y": pt["y"],
+                        "button": "left", "clickCount": 1, "buttons": 1,
+                    })
+                cdp.pump(1.5)
+
+        if args.click:
+            cx, cy = [float(v) for v in args.click.split(",")]
+            for etype in ("mousePressed", "mouseReleased"):
+                cdp.call("Input.dispatchMouseEvent", {
+                    "type": etype, "x": cx, "y": cy,
+                    "button": "left", "clickCount": 1,
+                })
+            cdp.pump(0.8)
+
+        if args.drag_crank is not None:
+            expr = "window.__orrery && window.__orrery.knobScreen()"
+            result = cdp.call("Runtime.evaluate", {
+                "expression": expr, "returnByValue": True,
+            })
+            pt = result.get("result", {}).get("value")
+            if pt:
+                start = cdp.call("Runtime.evaluate", {
+                    "expression": "window.__orrery.state.driveAngle",
+                    "returnByValue": True,
+                }).get("result", {}).get("value", 0)
+                cdp.call("Input.dispatchMouseEvent", {
+                    "type": "mousePressed", "x": pt["x"], "y": pt["y"],
+                    "button": "left", "clickCount": 1, "buttons": 1,
+                })
+                steps = 12
+                last = pt
+                for i in range(1, steps + 1):
+                    angle = start + args.drag_crank * i / steps
+                    res = cdp.call("Runtime.evaluate", {
+                        "expression": f"window.__orrery.crankScreenAt({angle})",
+                        "returnByValue": True,
+                    })
+                    target = res.get("result", {}).get("value") or pt
+                    cdp.call("Input.dispatchMouseEvent", {
+                        "type": "mouseMoved",
+                        "x": target["x"], "y": target["y"],
+                        "button": "left", "buttons": 1,
+                    })
+                    last = target
+                    time.sleep(0.03)
+                cdp.call("Input.dispatchMouseEvent", {
+                    "type": "mouseReleased", "x": last["x"], "y": last["y"],
+                    "button": "left", "clickCount": 1,
+                })
+                cdp.pump(1.5)
+
+        if args.drag_camera:
+            dx, dy = [float(v) for v in args.drag_camera.split(",")]
+            cx, cy = args.width // 2, args.height // 2
+            cdp.call("Input.dispatchMouseEvent", {
+                "type": "mousePressed", "x": cx, "y": cy,
+                "button": "left", "clickCount": 1, "buttons": 1,
+            })
+            for i in range(1, 9):
+                cdp.call("Input.dispatchMouseEvent", {
+                    "type": "mouseMoved",
+                    "x": cx + dx * i / 8, "y": cy + dy * i / 8,
+                    "button": "left", "buttons": 1,
+                })
+                time.sleep(0.02)
+            cdp.call("Input.dispatchMouseEvent", {
+                "type": "mouseReleased", "x": cx + dx, "y": cy + dy,
+                "button": "left", "clickCount": 1,
+            })
+            cdp.pump(1.5)
+
+        if args.scroll_camera is not None:
+            cdp.call("Input.dispatchMouseEvent", {
+                "type": "mouseWheel", "x": args.width // 2, "y": args.height // 2,
+                "deltaX": 0, "deltaY": args.scroll_camera,
+            })
+            cdp.pump(1.5)
+
+        if args.eval:
+            result = cdp.call("Runtime.evaluate", {
+                "expression": args.eval, "returnByValue": True, "awaitPromise": True,
+            })
+            print(json.dumps(result.get("result", {}), indent=2))
+
+        cdp.pump(0.5)
+        if not args.no_screenshot:
+            shot = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+            with open(args.out, "wb") as f:
+                f.write(base64.b64decode(shot["data"]))
+            print(f"wrote {args.out}")
+        errors = cdp.console_errors
+        if args.json:
+            print(json.dumps(errors))
+        else:
+            if errors:
+                print("console errors:")
+                for e in errors:
+                    print("  " + e)
+            else:
+                print("console errors: none")
+            if cdp.console_warnings:
+                print("console warnings:")
+                for w in cdp.console_warnings:
+                    print("  " + w)
+    finally:
+        if ws:
+            ws.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
